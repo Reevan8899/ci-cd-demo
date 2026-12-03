@@ -9,8 +9,12 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  test:
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -20,4 +24,70 @@ jobs:
         with:
           python-version: '3.10'
       - run: python -m pip install -r requirements.txt
+      - run: python -m ruff check app tests
+
+  test:
+    name: test (${{ matrix.python-version }})
+    needs: lint
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.9', '3.10', '3.11']
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Find the pip cache directory
+        id: pip-cache
+        run: echo "path=$(python -m pip cache dir)" >> "$GITHUB_OUTPUT"
+      - name: Cache pip downloads
+        uses: actions/cache@v5
+        with:
+          path: ${{ steps.pip-cache.outputs.path }}
+          key: ${{ runner.os }}-${{ runner.arch }}-pip-${{ matrix.python-version }}-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-pip-${{ matrix.python-version }}-
+      - run: python -m pip install -r requirements.txt
       - run: python -m pytest -v --cov=app --cov-report=term-missing
+
+  deploy:
+    name: deploy (simulation)
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Simulate deployment after successful tests
+        run: |
+          printf 'Simulation: preparing deployment for %s.\n' "$GITHUB_SHA"
+          printf 'Simulation: deployment completed.\n'
+
+  publish:
+    name: publish container
+    needs: deploy
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Build, test and push the Docker image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker build \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --tag "$image:$GITHUB_SHA" --tag "$image:latest" .
+          actual=$(docker run --rm "$image:$GITHUB_SHA" add 2 3)
+          test "$actual" = 5
+          printf 'Container smoke check: add 2 3 = %s\n' "$actual"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$image:$GITHUB_SHA"
+          docker push "$image:latest"
